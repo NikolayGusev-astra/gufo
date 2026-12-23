@@ -484,6 +484,12 @@ public:
            model_->ExtraStop(token);
   }
 
+  // Whether the package declares a reasoning phase.
+  [[nodiscard]] bool MayReason() const {
+    const auto& chat = model_->chat_config();
+    return chat && chat->member_str("thinking", "never") != "never";
+  }
+
   // What the request asks for and this load cannot enforce: grammars, log
   // probabilities and penalties need the logits the package does not return,
   // a tool grammar also a call syntax Gufo knows.
@@ -499,6 +505,10 @@ public:
     const auto refuse = [&](std::string_view what) {
       return std::string(what) + " is not supported: " + why;
     };
+    if (request.reasoning.budget_tokens && close_tokens_.empty() &&
+        MayReason() && request.reasoning.enabled != false)
+      return "a reasoning budget is not supported: how this Loom package's "
+             "model ends its reasoning is unknown";
     if (AsksForGrammar(request) && !CanConstrain(request))
       return refuse(request.response_format ? "response_format"
                                             : "a required tool call");
@@ -643,6 +653,11 @@ public:
     context->shaped = AsksForGrammar(request);
     if (request.reasoning.budget_tokens && !close_tokens_.empty())
       context->reasoning_budget = request.reasoning.budget_tokens;
+    else if (request.reasoning.budget_tokens && context->opens_reasoning &&
+             !unenforced_budget_.exchange(true))
+      ext::Host{}.Log(ext::LogLevel::kWarn, "loom",
+                      "how this package's model ends its reasoning is unknown: "
+                      "the server's reasoning budget is ignored");
     if (const std::size_t media =
             loom_text_embed_request_media(handle, nullptr, nullptr, 0)) {
       std::vector<std::uint32_t> offsets(media), counts(media);
@@ -2289,6 +2304,7 @@ private:
   // Whether the log already said what this load does not enforce (WarnOnce).
   mutable std::atomic<bool> unenforced_grammar_{false};
   mutable std::atomic<bool> unenforced_controls_{false};
+  mutable std::atomic<bool> unenforced_budget_{false};
   // The longest chat body whose renders share one hold of the model mutex.
   static constexpr std::size_t kHeldRenderBytes = std::size_t{64} << 10;
   // Prompt tokens per prefill epoch while other sessions decode, below the
