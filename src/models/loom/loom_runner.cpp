@@ -515,7 +515,7 @@ public:
     if (request.reasoning.budget_tokens && close_tokens_.empty() &&
         Reasons(request))
       return "a reasoning budget is not supported: how this Loom package's "
-             "model ends its reasoning is unknown";
+             "model ends its reasoning is unknown; leave the budget out";
     if (AsksForGrammar(request) && !CanConstrain(request))
       return refuse(request.response_format ? "response_format"
                                             : "a required tool call");
