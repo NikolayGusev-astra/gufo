@@ -484,10 +484,17 @@ public:
            model_->ExtraStop(token);
   }
 
-  // Whether the package declares a reasoning phase.
-  [[nodiscard]] bool MayReason() const {
+  // Whether the request leaves the model reasoning: an "always" package does
+  // whatever it says, and a "toggle" one has its own default.
+  [[nodiscard]] bool Reasons(const ext::ChatRequest& request) const {
     const auto& chat = model_->chat_config();
-    return chat && chat->member_str("thinking", "never") != "never";
+    const auto thinking =
+        chat ? chat->member_str("thinking", "never") : std::string("never");
+    if (thinking == "never")
+      return false;
+    const auto* on = chat->find("thinking_default");
+    return thinking == "always" || request.reasoning.enabled.value_or(
+                                       !on || !on->is_bool() || on->as_bool());
   }
 
   // What the request asks for and this load cannot enforce: grammars, log
@@ -506,7 +513,7 @@ public:
       return std::string(what) + " is not supported: " + why;
     };
     if (request.reasoning.budget_tokens && close_tokens_.empty() &&
-        MayReason() && request.reasoning.enabled != false)
+        Reasons(request))
       return "a reasoning budget is not supported: how this Loom package's "
              "model ends its reasoning is unknown";
     if (AsksForGrammar(request) && !CanConstrain(request))
