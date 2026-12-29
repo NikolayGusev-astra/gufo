@@ -3788,7 +3788,7 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
     (void)refused("copy_ticket", "ram", bytes, &ticket.observed);
     return {};
   }
-  if (ticket.Debited()) ++::gufo::trio::metrics.ticket_granted;
+  ::gufo::trio::metrics.RecordGrant(ticket);
   const auto retain = request.Retain(request.capture_tokens, bytes);
   if (!cache.ram_enabled || bytes > cache.budget) {
     const auto reason = cache.ram_enabled ? "over_budget" : "ram_off";

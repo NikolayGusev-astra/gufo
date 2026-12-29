@@ -22,7 +22,8 @@ struct Metrics {
   Cell ram_admission_refused{};
   Cell copy_limit_refused{};
   Cell ticket_refused{};
-  Cell ticket_granted{};
+  Cell ticket_granted_legacy{};
+  Cell ticket_granted_claims{};
   Cell ticket_refused_cache_busy{};
   Cell ticket_refused_invalid{};
   Cell ticket_refused_charge_changed{};
@@ -37,6 +38,14 @@ struct Metrics {
   Cell mtp_rounds{};
   Cell mtp_proposed{};
   Cell mtp_accepted{};
+
+  template<class Ticket>
+  void RecordGrant(const Ticket& ticket) noexcept {
+    if (!ticket.Debited()) return;
+    auto& counter = ticket.observed.granted_with_claims ? ticket_granted_claims
+                                                       : ticket_granted_legacy;
+    ++counter;
+  }
 
   void Lookup(bool live, bool disk, std::uint64_t tokens,
               std::uint64_t restored, std::uint64_t remapped) noexcept {
@@ -87,7 +96,11 @@ struct Metrics {
     sample("ram_admission_refused_total", ram_admission_refused.load());
     sample("copy_limit_refused_total", copy_limit_refused.load());
     sample("ticket_refused_total", ticket_refused.load());
-    sample("ticket_granted_total", ticket_granted.load());
+    const auto legacy = ticket_granted_legacy.load();
+    const auto claims = ticket_granted_claims.load();
+    sample("ticket_granted_total", legacy + claims);
+    sample("ticket_granted_legacy_total", legacy);
+    sample("ticket_granted_claims_total", claims);
     sample("ticket_refused_cache_busy_total", ticket_refused_cache_busy.load());
     sample("ticket_refused_invalid_total", ticket_refused_invalid.load());
     sample("ticket_refused_charge_changed_total", ticket_refused_charge_changed.load());

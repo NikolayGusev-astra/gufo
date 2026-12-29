@@ -121,6 +121,7 @@ public:
   };
   // Stack-only observations, not a second ledger snapshot. Absent = not read.
   struct Observation {
+    bool granted_with_claims{};
     Reason reason{Reason::kNone};
     const char* detail{"unclassified"};
     bool credit_missed{};
@@ -194,6 +195,7 @@ public:
     } while (!pending.compare_exchange_weak(n, n + bytes));
     held_ = bytes;
     pending_ = &pending;
+    observed.granted_with_claims = claims.cap_bytes != 0;
     return true;
   }
 };

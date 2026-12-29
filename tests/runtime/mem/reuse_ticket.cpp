@@ -2,6 +2,7 @@
 #include "src/runtime/hip/live_page_cap.hpp"
 #include "src/runtime/mem/account.hpp"
 #include "src/runtime/mem/ledger.hpp"
+#include "src/runtime/trio_metrics.hpp"
 #include <cassert>
 #include <cstdio>
 using namespace gufo::mem;
@@ -30,6 +31,13 @@ int main() {
     };
     assert(ledger.ChargedBytes() == 16 * 220 * page);
     CopyTicket denied;
+    gufo::trio::Metrics counters;
+    counters.RecordGrant(denied);  // No debit on the bypass path.
+    {
+      CopyTicket legacy;
+      assert(legacy.Try(pending, page, budget, committed, 0, 1, 1540, whole));
+      counters.RecordGrant(legacy);
+    }
     { // Also exercise a fully committed 6 GiB, not only the prepared prefix.
       constexpr auto tight = (GUFO_STATE_PAGE_CAP - whole) * page - budget;
       static_assert(tight == 3536 * page);
@@ -39,6 +47,12 @@ int main() {
                          whole + 16 * 198, claims));
       assert(yes.Try(pending, page, budget, budget, 0, 16, 352,
                      whole + 16 * 198, claims));
+      counters.RecordGrant(denied);
+      counters.RecordGrant(yes);
+      const auto text = counters.Render(LivePageCap{GUFO_STATE_PAGE_CAP});
+      assert(text.find("gufo_trio_ticket_granted_total 2\n") != std::string::npos);
+      assert(text.find("gufo_trio_ticket_granted_legacy_total 1\n") != std::string::npos);
+      assert(text.find("gufo_trio_ticket_granted_claims_total 1\n") != std::string::npos);
     }
     assert(!denied.Try(pending, page, budget, committed, 0, 16, 352,
                        whole + 16 * 198)); // old veto without shared accounts
