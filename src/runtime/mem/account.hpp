@@ -63,6 +63,30 @@ struct SessionFit {
                                      std::size_t demand_bytes,
                                      std::size_t capacity) noexcept;
 
+/// Intersect the device fit with a separately capped physical pool. Before
+/// setup use the full slot size as an upper bound. After setup exclude whole
+/// mappings and committed cache pages, not reusable free-list handles.
+[[nodiscard]] inline SessionFit PoolFit(SessionFit fit, std::size_t slots,
+                                        std::size_t slot_bytes, std::size_t demand,
+                                        std::size_t pool, std::size_t mapped = 0,
+                                        std::size_t lendable = 0) noexcept {
+  using Kind = SessionFit::Kind;
+  if (!slots || !demand || fit.kind == Kind::kRefused ||
+      (fit.kind == Kind::kFits && slot_bytes <= pool / slots))
+    return fit;
+  if (mapped > pool || lendable > pool - mapped)
+    return {.kind = Kind::kRefused};
+  const auto available = pool - mapped - lendable;
+  if (available < demand)
+    return {.kind = Kind::kRefused};
+  if (fit.kind == Kind::kShared && fit.cap_bytes <= available)
+    return fit;
+  const auto full = available / demand;
+  return {.kind = Kind::kShared,
+          .full_sessions = full < slots ? full : slots,
+          .cap_bytes = available};
+}
+
 /// The state of one session: the regions it writes and the pages it may map.
 ///
 /// A session's regions reserve their whole context as addresses, but the

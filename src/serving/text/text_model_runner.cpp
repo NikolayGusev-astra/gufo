@@ -302,6 +302,20 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
     }
   }
 
+#ifdef GUFO_STATE_PAGE_CAP
+  // Activate account discovery before ComponentTextCache creates its slots,
+  // even when device memory alone would fit every session.
+  const auto pool_fit = mem::PoolFit(
+      shared_state.value_or(mem::SessionFit{}), state_count,
+      per_state_reservation.value_or(0),
+      resources.demand_mapped_state_bytes.value_or(0),
+      std::size_t{GUFO_STATE_PAGE_CAP} * mem::kPageBytes);
+  if (pool_fit.kind == mem::SessionFit::Kind::kRefused)
+    throw std::invalid_argument("state page cap cannot hold one full context");
+  if (pool_fit.kind == mem::SessionFit::Kind::kShared)
+    shared_state = pool_fit;
+#endif
+
   auto plans = runner->SupportedPlans();
   if (plans.empty()) {
     throw std::invalid_argument(
@@ -437,6 +451,24 @@ struct TextRunnerPool::Impl {
             " sessions; use fewer --sessions, a smaller --context, or "
             "--cache-ram-bytes off");
       }
+#ifdef GUFO_STATE_PAGE_CAP
+      // No request owns context rows yet. Whole regions are mapped and
+      // prepared cache backing may not be returned in time for a writer.
+      if (validated.shared_state && component_cache->shared_state()) {
+        auto& ledger = mem::StateLedger::Process();
+        const auto totals = ledger.Totals();
+        const auto fit = mem::PoolFit(
+            *validated.shared_state, state_count, 0,
+            validated.resources.demand_mapped_state_bytes.value_or(0),
+            std::size_t{GUFO_STATE_PAGE_CAP} * mem::kPageBytes,
+            totals.mapped_bytes, totals.lendable_bytes);
+        if (fit.kind == mem::SessionFit::Kind::kRefused)
+          throw std::invalid_argument("state pool short after slot and cache setup");
+        ledger.SetPromiseCap(fit.cap_bytes);
+        Logger::Info("memory", "event=state_pool_ready shared_state_bytes=" +
+                                   std::to_string(fit.cap_bytes));
+      }
+#endif
       // An explicit budget the host cannot hold is trimmed. Say so: the user
       // asked for that much retention and gets less.
       if (const auto granted = component_cache->ram_budget();
