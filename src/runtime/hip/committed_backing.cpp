@@ -88,7 +88,7 @@ struct BackingState : std::enable_shared_from_this<BackingState> {
   std::atomic<std::size_t> lent_pages{}, lent_total{};
   // Set once loading ends; from then on new pages come only from free host
   // memory, never from reclaim.
-  std::atomic<bool> serving{};
+  std::atomic<bool> serving{}, committed_only{};
   // Units given back to the host under memory pressure (Surrender): state
   // pages and pinned segments, under `growth`. Their blocks stay reserved,
   // for pages in `lent`, until Grow() commits them again. Retired pages
@@ -142,6 +142,8 @@ struct BackingState : std::enable_shared_from_this<BackingState> {
   // True means the caller should search again.
   bool Grow(std::size_t seen) {
     const std::lock_guard lock(growth);
+    if (committed_only.load())
+      return false;
     const auto first = committed.load(std::memory_order_acquire);
     if (first != seen)
       return true;
@@ -610,7 +612,9 @@ bool CommittedBackingPool::CanFit(
   // Read the committed frontier first. Concurrent growth can then only
   // overestimate available space, leaving final admission to TryAcquire.
   const auto growable =
-      state_->capacity - state_->committed.load(std::memory_order_acquire);
+      state_->committed_only.load()
+          ? 0
+          : state_->capacity - state_->committed.load(std::memory_order_acquire);
   // Payloads kept outside the pool hold budget the pool cannot grow into.
   const auto held = held_bytes ? 1 + (held_bytes - 1) / state_->block_bytes : 0;
   const auto uncommitted = growable - std::min(growable, held);
@@ -696,7 +700,7 @@ std::optional<BackingBlock> CommittedBackingPool::TryAcquire(
 }
 void CommittedBackingPool::GrowAhead(std::size_t reserve_bytes) {
   // Units surrendered under host pressure can come back below capacity.
-  if (!reserve_bytes ||
+  if (!reserve_bytes || state_->committed_only.load() ||
       (state_->committed.load(std::memory_order_acquire) == state_->capacity &&
        !state_->surrendered_bytes.load(std::memory_order_relaxed)))
     return;
@@ -775,7 +779,8 @@ std::size_t CommittedBackingPool::PageCommitAllocations() const noexcept {
 std::size_t CommittedBackingPool::LongTermPinnedBytes() const noexcept {
   return state_->pinned_bytes.load(std::memory_order_relaxed);
 }
-void CommittedBackingPool::StartServing() noexcept {
+void CommittedBackingPool::StartServing(bool committed_only) noexcept {
+  state_->committed_only.store(committed_only);
   state_->serving.store(true, std::memory_order_release);
 }
 bool CommittedBackingPool::Lends() const noexcept {

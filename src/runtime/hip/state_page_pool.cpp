@@ -493,12 +493,15 @@ std::size_t PagePool::Borrow(std::size_t pages) {
 }
 
 void PagePool::BorrowBelowFloor(std::size_t pages) {
+  std::size_t missing;
   {
     std::lock_guard lock(mutex_);
-    if (free_.size() + recycled_.size() >= pages)
+    const auto available = free_.size() + recycled_.size();
+    if (available >= pages)
       return;
+    missing = pages - available;
   }
-  if (!may_create_(pages * kPageBytes))
+  if (!state_page_cap.CanCreate(missing) || !may_create_(pages * kPageBytes))
     (void)Borrow(std::max(pages, kBorrowBatchPages));
 }
 
@@ -1245,7 +1248,10 @@ void PagePool::Run() {
       // an 8 GiB warm-up from free blocks alone brought memory pressure
       // (PSI full 28%) and compaction stalls into serving.
       const std::size_t free = free_.size() + recycled_.size();
-      bool create = may_create_(
+      // A full physical cap is pressure even with plenty of host RAM.
+      // Let the worker borrow/shed, never call a lender under the pool lock.
+      const bool room = state_page_cap.CanCreate();
+      bool create = room && may_create_(
           free >= kHighPages ? kPageBytes + HostFreeFloorBytes() : kPageBytes);
       if (!create && free < kLowPages) {
         // Otherwise take pages the RAM cache borrowed from the promised
@@ -1265,7 +1271,7 @@ void PagePool::Run() {
       // threads, never below the floor of MemAvailable, and not while the
       // cache evicted last is being read back (CheckRefaults).
       bool by_reclaim = false;
-      if (!create && (warm_bytes_ > 0 || free < kLowPages) &&
+      if (room && !create && (warm_bytes_ > 0 || free < kLowPages) &&
           MayReclaim(Clock::now()))
         create = by_reclaim = true;
       if (!create) {

@@ -14,6 +14,7 @@
 #include <string>
 #include <utility>
 
+#include "src/runtime/c16_trial.hpp"
 #include "src/runtime/cache/streaming.hpp"
 #include "src/runtime/hip/committed_backing.hpp"
 #include "src/runtime/hip/copy_engine.hpp"
@@ -330,7 +331,8 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - prepared)
             .count();
-    backing->pool->StartServing();
+    // Read the synchronous trial scope here, never from a growth thread.
+    backing->pool->StartServing(c16::ram_only && c16::partial_copy);
     serving->store(true, std::memory_order_release);
     {
       // A refusal while loading is not a refusal while serving.

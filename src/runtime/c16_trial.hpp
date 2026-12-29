@@ -7,14 +7,21 @@ namespace gufo::c16 {
 inline thread_local bool admitted = false;
 // Set only by the validated long KV8 plan during synchronous commit.
 inline thread_local bool partial_copy = false;
+inline thread_local bool ram_only = false;
 struct Scope {
+  bool previous_ram = ram_only;
   bool previous_copy = partial_copy;
   bool previous = admitted;
-  explicit Scope(bool automatic) {
+  explicit Scope(bool automatic, bool only_ram = false) {
+    ram_only = only_ram;
     partial_copy = false;
     const char* flag = std::getenv("GUFO_C16_TRIAL");
     admitted = !automatic && flag && std::string_view(flag) == "1";
   }
-  ~Scope() { admitted = previous; partial_copy = previous_copy; }
+  ~Scope() {
+    ram_only = previous_ram;
+    admitted = previous;
+    partial_copy = previous_copy;
+  }
 };
 }

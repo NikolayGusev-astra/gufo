@@ -685,6 +685,7 @@ struct ComponentTextCache::Impl {
   // Only for the explicit C16 RAM-only trial. This limits new copies, never
   // the live slot, already shared chunks, or the size of the input.
   std::optional<std::size_t> copy_limit;
+  std::atomic<std::size_t> copying_bytes{};
   bool CopyTooLarge(std::size_t bytes) const noexcept {
     if (!copy_limit || bytes <= *copy_limit) return false;
     ++::gufo::trio::metrics.copy_limit_refused;
@@ -692,7 +693,7 @@ struct ComponentTextCache::Impl {
   }
   // Optional work must not wait on admission. Count an idle frontier worker
   // as active and never assume the next request can use an idle slot's KV.
-  bool TryCopy(::gufo::mem::CopyTicket& ticket, std::size_t bytes) const {
+  bool TryCopy(::gufo::mem::CopyTicket& ticket, std::size_t bytes) {
     if (!copy_limit || !bytes)
       return true;
     const std::unique_lock lock(mutex, std::try_to_lock);
@@ -701,7 +702,16 @@ struct ComponentTextCache::Impl {
     const auto active = std::ranges::count_if(entries, [](const auto& e) {
       return e->busy || e->reserved || e->frontier_active;
     });
-    return ticket.Try(bytes, *copy_limit, active);
+    if (!resources->committed_backing_bytes ||
+        !resources->surrendered_backing_bytes)
+      return false;
+    const auto state = mem::StateLedger::Process().Totals();
+    static_assert(mem::kPageBytes == mem::GufoKv8Window::page);
+    return ticket.Try(copying_bytes, bytes, *copy_limit,
+                      resources->committed_backing_bytes(),
+                      resources->surrendered_backing_bytes(), active,
+                      state.pooled_bytes / mem::kPageBytes,
+                      state.mapped_bytes / mem::kPageBytes);
   }
   // A host-pressure episode was logged; cleared when the shortfall ends.
   bool host_pressure_reported{};  // Packed: sizeof(Impl) is charged.
@@ -1014,12 +1024,14 @@ struct ComponentTextCache::Impl {
       lender_grant = borrowable ? std::min(own_grant, ram) : ram;
       lender_guard.Add(lender_grant);
       {
-        gufo::c16::Scope trial(automatic_ram);
+        gufo::c16::Scope trial(automatic_ram, count == 16 && !options);
         resources->commit_backing(ram);
         if (gufo::c16::partial_copy && count == 16 && !options) {
-          copy_limit = ram;
-          if (resources->backing_capacity_bytes)
-            copy_limit = std::min(ram, resources->backing_capacity_bytes());
+          // No growth in this trial: reject impossible snapshots before
+          // retention or an attempted capture. Free runs are checked later.
+          copy_limit = resources->committed_backing_bytes
+                           ? std::min(ram, resources->committed_backing_bytes())
+                           : 0;
         }
       }
       LogDeferredBacking(*resources, ram, borrowable, usable);
@@ -3605,13 +3617,8 @@ void ComponentTextCache::Lease::PreparePrefill(std::size_t tokens) {
   // Between this thread's launches: nothing of the model's is in flight.
   if (impl_->cache->resources->settle)
     impl_->cache->resources->settle();
-  if (impl_->cache->resources->prepare_prefill) {
-    // GrowAhead is asynchronous. Check the entire possible grant, not the
-    // prompt delta. This is a veto, not accounting for the worker lifetime.
-    ::gufo::mem::CopyTicket warm;
-    if (impl_->cache->TryCopy(warm, impl_->cache->copy_limit.value_or(0)))
-      impl_->cache->resources->prepare_prefill(tokens);
-  }
+  if (!impl_->cache->copy_limit && impl_->cache->resources->prepare_prefill)
+    impl_->cache->resources->prepare_prefill(tokens);
 }
 
 std::size_t ComponentTextCache::Lease::CaptureBytes() const {
@@ -3765,8 +3772,10 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
                          ? payloads[a].bytes > payloads[b].bytes
                          : a < b;
             });
+            // Never pin extra live pages for a committed-only capture.
+            // Already shared history is still handled by History::Capture.
             const bool share_rows =
-                cache.resources->share &&
+                !cache.copy_limit && cache.resources->share &&
                 cache.resources->adapter->GetCapabilities().shared_restore;
             while (true) {
               try {
@@ -3810,7 +3819,7 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
                   }
                   buffers[i] = cache.resources->allocate(payload);
                   borrowed[i] =
-                      buffers[i].borrow && rows
+                      !cache.copy_limit && buffers[i].borrow && rows
                           ? view ? *view
                                  : cache.resources->adapter->BorrowRowsView(
                                        request.slot.Execution(),

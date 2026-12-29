@@ -10,6 +10,11 @@ class LivePageCap {
   explicit constexpr LivePageCap(std::size_t limit) noexcept : limit_(limit) {}
   std::size_t used() const noexcept { return used_.load(); }
 
+  // Hint for the refill worker only. TryCreate still owns the atomic debit.
+  bool CanCreate(std::size_t count = 1) const noexcept {
+    return count <= limit_ - used();
+  }
+
   template<class Create>
   bool TryCreate(Create create) noexcept {
     auto n = used();
@@ -96,38 +101,46 @@ struct GufoKv8Window {
 #ifndef GUFO_STATE_PAGE_CAP
 #error Define GUFO_STATE_PAGE_CAP consistently for the experimental build
 #endif
-// Additional veto for optional RAM copies. This is not a reservation for
-// future decode. Actual handle creation still goes through TryCreate.
+// Per-cache throttle for in-flight payload bytes, NOT a physical charge.
+// A ticket permits an attempt; only ReserveBacking owns storage. Do not
+// subtract kBackingFree's complement here: that includes reservations by
+// these same tickets and evictable checkpoints.
 class CopyTicket {
-  inline static std::atomic<std::size_t> pending{0};
-  std::size_t held = 0;
- public:
+  std::atomic<std::size_t>* pending_{};
+  std::size_t held_{};
+
+public:
   CopyTicket() = default;
   CopyTicket(const CopyTicket&) = delete;
   CopyTicket& operator=(const CopyTicket&) = delete;
-  ~CopyTicket() { if (held) pending.fetch_sub(held); }
-  bool Try(std::size_t bytes, std::size_t budget,
-           std::size_t active = 16) noexcept {
-    if (held) return false;
-    if (!bytes) return true;
-    constexpr auto page = GufoKv8Window::page;
-    if (!active || active > 16) return false;
-    // w49: all slots pay whole regions, only active slots pay full rows.
-    // Assume no overlap with already charged handles, including pool stock.
+  ~CopyTicket() {
+    if (pending_)
+      pending_->fetch_sub(held_);
+  }
+  bool Try(std::atomic<std::size_t>& pending, std::size_t bytes,
+           std::size_t budget, std::size_t committed, std::size_t surrendered,
+           std::size_t active, std::size_t pooled, std::size_t mapped) noexcept {
+    if (pending_ || !active || active > 16 || surrendered > committed)
+      return false;
     using W = GufoKv8Window;
+    constexpr auto whole = 16 * W::Whole();
     constexpr auto rows = W::Session(W::window, W::window, 0) - W::Whole();
-    const auto live = 16 * W::Whole() + active * rows;
-    constexpr std::size_t cap = GUFO_STATE_PAGE_CAP;
-    const auto need = GufoKv8Window::Pages(bytes);
+    // Single-device C16: Whole is backed at slot creation. Credit no
+    // context mappings (possibly idle/aliased), future creates or loans.
+    // Leave even the full active row demand in the live pool. This is a
+    // veto, not a promise against subsequent admissions or pool changes.
+    if (mapped < whole || pooled < active * rows ||
+        whole + active * rows > GUFO_STATE_PAGE_CAP)
+      return false;
+    const auto resident = committed - surrendered;
+    const auto room = resident < budget ? resident : budget;
     auto n = pending.load();
     do {
-      const auto used = state_page_cap.used();
-      if (used >= cap || live >= cap - used) return false;
-      auto room = cap - used - live;
-      if (budget/page < room) room = budget/page;
-      if (n > room || need > room - n) return false;
-    } while (!pending.compare_exchange_weak(n,n+need));
-    held = need;
+      if (n > room || bytes > room - n)
+        return false;
+    } while (!pending.compare_exchange_weak(n, n + bytes));
+    held_ = bytes;
+    pending_ = &pending;
     return true;
   }
 };

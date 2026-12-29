@@ -168,7 +168,9 @@ public:
   [[nodiscard]] std::size_t LongTermPinnedBytes() const noexcept;
   // Ends loading: with state pages, later segments take free host pages
   // only, since a page made by reclaim may compact beside running work.
-  void StartServing() noexcept;
+  // After WaitForGrowth, committed_only also forbids recommit and fallback
+  // host allocations. Lending and returning existing pages remain enabled.
+  void StartServing(bool committed_only = false) noexcept;
   // True when segments are state pages that sessions can borrow.
   [[nodiscard]] bool Lends() const noexcept;
   // Pages lent to sessions now, and in all.
