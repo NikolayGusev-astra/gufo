@@ -130,5 +130,8 @@ struct ComponentCacheResources {
   // a hardware queue with decode, a 15K-token DeepSeek restore beside decode
   // waited ~1 s behind it instead of finishing in ~0.1 s.
   bool restore_beside_decode{false};
+  // Optional nonblocking confirmation: serving cannot grow or recommit.
+  // This does not imply free blocks or prohibit lending and surrender.
+  std::function<bool()> committed_only_backing;
 };
 }  // namespace gufo::cache

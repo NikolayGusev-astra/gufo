@@ -171,6 +171,7 @@ public:
   // After WaitForGrowth, committed_only also forbids recommit and fallback
   // host allocations. Lending and returning existing pages remain enabled.
   void StartServing(bool committed_only = false) noexcept;
+  [[nodiscard]] bool CommittedOnly() const noexcept;
   // True when segments are state pages that sessions can borrow.
   [[nodiscard]] bool Lends() const noexcept;
   // Pages lent to sessions now, and in all.

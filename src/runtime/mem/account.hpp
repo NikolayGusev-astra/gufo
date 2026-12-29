@@ -150,6 +150,12 @@ public:
 
   [[nodiscard]] std::size_t need_tokens() const;
   [[nodiscard]] std::size_t mapped_bytes() const;
+  // Optional cache work must not wait on admission. No credit on contention.
+  [[nodiscard]] std::size_t TryMappedBytes(bool* missed = nullptr) const {
+    const std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock && missed) *missed = true;  // Sticky across the scan.
+    return lock ? mapped_ : 0;
+  }
   /// What this session costs the budget: the larger of its need's pages
   /// and its mapped pages.
   [[nodiscard]] std::size_t charged_bytes() const;

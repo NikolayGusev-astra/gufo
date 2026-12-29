@@ -783,6 +783,9 @@ void CommittedBackingPool::StartServing(bool committed_only) noexcept {
   state_->committed_only.store(committed_only);
   state_->serving.store(true, std::memory_order_release);
 }
+bool CommittedBackingPool::CommittedOnly() const noexcept {
+  return state_->committed_only.load();
+}
 bool CommittedBackingPool::Lends() const noexcept {
   return state_->lendable != nullptr;
 }

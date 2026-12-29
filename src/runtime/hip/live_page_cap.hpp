@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstddef>
+#include <optional>
 
 namespace gufo::mem {
 // Count physical pool handles, not virtual mappings. A successful allocation
@@ -101,6 +102,10 @@ struct GufoKv8Window {
 #ifndef GUFO_STATE_PAGE_CAP
 #error Define GUFO_STATE_PAGE_CAP consistently for the experimental build
 #endif
+struct CopyClaims {
+  std::size_t cap_bytes{}, charged_bytes{}, mapped_bytes{};
+};
+
 // Per-cache throttle for in-flight payload bytes, NOT a physical charge.
 // A ticket permits an attempt; only ReserveBacking owns storage. Do not
 // subtract kBackingFree's complement here: that includes reservations by
@@ -110,6 +115,25 @@ class CopyTicket {
   std::size_t held_{};
 
 public:
+  enum class Reason {
+    kNone, kCacheBusy, kInvalid, kChargeChanged, kGeometry,
+    kClaims, kPool, kLegacyPool, kLegacyCap, kRoom
+  };
+  // Stack-only observations, not a second ledger snapshot. Absent = not read.
+  struct Observation {
+    Reason reason{Reason::kNone};
+    const char* detail{"unclassified"};
+    bool credit_missed{};
+    std::optional<bool> fixed;
+    std::optional<std::size_t> active, cap, charged, credit, pooled, mapped,
+        committed, surrendered, room, pending;
+  } observed;
+  bool Refuse(Reason reason, const char* detail) noexcept {
+    observed.reason = reason;
+    observed.detail = detail;
+    return false;
+  }
+  bool Debited() const noexcept { return pending_ != nullptr; }
   CopyTicket() = default;
   CopyTicket(const CopyTicket&) = delete;
   CopyTicket& operator=(const CopyTicket&) = delete;
@@ -119,25 +143,54 @@ public:
   }
   bool Try(std::atomic<std::size_t>& pending, std::size_t bytes,
            std::size_t budget, std::size_t committed, std::size_t surrendered,
-           std::size_t active, std::size_t pooled, std::size_t mapped) noexcept {
-    if (pending_ || !active || active > 16 || surrendered > committed)
-      return false;
+           std::size_t active, std::size_t pooled, std::size_t mapped,
+           CopyClaims claims = {}) noexcept {
+    observed.pooled = pooled;
+    observed.mapped = mapped;
+    observed.committed = committed;
+    observed.surrendered = surrendered;
+    if (pending_) return Refuse(Reason::kInvalid, "held");
+    if (!active || active > 16) return Refuse(Reason::kInvalid, "active");
+    if (surrendered > committed) return Refuse(Reason::kInvalid, "surrendered");
     using W = GufoKv8Window;
     constexpr auto whole = 16 * W::Whole();
     constexpr auto rows = W::Session(W::window, W::window, 0) - W::Whole();
-    // Single-device C16: Whole is backed at slot creation. Credit no
-    // context mappings (possibly idle/aliased), future creates or loans.
-    // Leave even the full active row demand in the live pool. This is a
-    // veto, not a promise against subsequent admissions or pool changes.
-    if (mapped < whole || pooled < active * rows ||
-        whole + active * rows > GUFO_STATE_PAGE_CAP)
-      return false;
+    if (mapped < whole)
+      return Refuse(Reason::kInvalid, "mapped_below_whole");
+    if (claims.cap_bytes) {
+      // Fixed backing only. PoolFit has already excluded whole and backing.
+      // Keep every unbacked claim (including unattached reservations) in
+      // pooled handles. An idle mapping cancels at most its own charge;
+      // never treat aliases, future creates or loans as free handles.
+      constexpr std::size_t limit = GUFO_STATE_PAGE_CAP;
+      const auto cap = W::Pages(claims.cap_bytes);
+      if (whole > limit) return Refuse(Reason::kGeometry, "whole");
+      if (cap > limit - whole) return Refuse(Reason::kGeometry, "cap");
+      if (W::Pages(committed) > limit - whole - cap)
+        return Refuse(Reason::kGeometry, "committed");
+      if (!claims.charged_bytes) return Refuse(Reason::kClaims, "zero_charge");
+      if (claims.charged_bytes > claims.cap_bytes)
+        return Refuse(Reason::kClaims, "over_cap");
+      if (claims.mapped_bytes > claims.charged_bytes)
+        return Refuse(Reason::kClaims, "credit_over_charge");
+      if (W::Pages(claims.mapped_bytes) > mapped - whole)
+        return Refuse(Reason::kClaims, "credit_over_mapped");
+      if (W::Pages(claims.charged_bytes - claims.mapped_bytes) > pooled)
+        return Refuse(Reason::kPool, "pool");
+    } else {
+      if (pooled < active * rows) return Refuse(Reason::kLegacyPool, "legacy_pool");
+      if (whole + active * rows > GUFO_STATE_PAGE_CAP)
+        return Refuse(Reason::kLegacyCap, "legacy_cap");
+    }
     const auto resident = committed - surrendered;
     const auto room = resident < budget ? resident : budget;
     auto n = pending.load();
     do {
-      if (n > room || bytes > room - n)
-        return false;
+      if (n > room || bytes > room - n) {
+        observed.room = room;
+        observed.pending = n;
+        return Refuse(Reason::kRoom, bytes > room ? "payload" : "pending");
+      }
     } while (!pending.compare_exchange_weak(n, n + bytes));
     held_ = bytes;
     pending_ = &pending;

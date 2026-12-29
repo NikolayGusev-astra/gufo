@@ -454,6 +454,9 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
       released += backing->pool->Surrender(bytes - released);
     return released;
   };
+  result->committed_only_backing = [backing] {
+    return backing->pool && backing->pool->CommittedOnly();
+  };
   result->committed_backing_bytes = [backing]() -> std::size_t {
     return backing->pool ? backing->pool->CommittedBytes() : 0;
   };

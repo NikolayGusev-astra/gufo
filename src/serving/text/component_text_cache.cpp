@@ -48,6 +48,18 @@ thread_local const ComponentTextCache::DiskClockTesting* disk_clock_testing{};
 // The checkpoint DiscardRetiredWrites is discarding on this thread: its
 // completion runs inside DiscardPending, here, only when it was discarded.
 thread_local std::uint64_t discarding_checkpoint{};
+
+// Even formatting a refusal can allocate. Never lose a live reply or let
+// that secondary failure escape the optional frontier worker.
+void LogFrontierRefusal(const std::exception& error) noexcept {
+  try {
+    // Never append arbitrary exception text to the refusal event.
+    const auto* refusal = dynamic_cast<const CaptureRefused*>(&error);
+    const std::string reason = refusal ? refusal->what() : "capture_error";
+    Logger::Info("cache", "event=frontier_capture_refused reason=" + reason);
+  } catch (...) {
+  }
+}
 }  // namespace
 struct ComponentTextCache::Impl {
   struct Entry {
@@ -692,26 +704,61 @@ struct ComponentTextCache::Impl {
     return true;
   }
   // Optional work must not wait on admission. Count an idle frontier worker
-  // as active and never assume the next request can use an idle slot's KV.
+  // as active. In shared mode reserve actual claims, not 266240 rows per
+  // worker. The ledger, not this advisory snapshot, enforces admission.
   bool TryCopy(::gufo::mem::CopyTicket& ticket, std::size_t bytes) {
+    using Reason = mem::CopyTicket::Reason;
+    auto& obs = ticket.observed;
     if (!copy_limit || !bytes)
       return true;
     const std::unique_lock lock(mutex, std::try_to_lock);
     if (!lock)
-      return false;
+      return ticket.Refuse(Reason::kCacheBusy, "cache_busy");
     const auto active = std::ranges::count_if(entries, [](const auto& e) {
       return e->busy || e->reserved || e->frontier_active;
     });
+    obs.active = active;
     if (!resources->committed_backing_bytes ||
         !resources->surrendered_backing_bytes)
-      return false;
-    const auto state = mem::StateLedger::Process().Totals();
+      return ticket.Refuse(Reason::kInvalid, "backing_callbacks");
+    const auto& live = mem::StateLedger::Process();
+    const bool fixed = resources->committed_only_backing &&
+                       resources->committed_only_backing();
+    const auto cap = live.PromiseCap();
+    mem::CopyClaims claims{fixed ? cap : 0, live.ChargedBytes()};
+    obs.fixed = fixed;
+    obs.cap = cap;
+    obs.charged = claims.charged_bytes;
+    if (claims.cap_bytes) {
+      // Credit each account once, including idle mappings. No allocation,
+      // waiting on admission or holding two account locks at a time.
+      for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto* account = entries[i]->account.get();
+        if (!account)
+          return ticket.Refuse(Reason::kInvalid, "account");
+        for (std::size_t j = 0; j < i; ++j)
+          if (entries[j]->account.get() == account)
+            return ticket.Refuse(Reason::kInvalid, "duplicate_account");
+        const auto credit = account->TryMappedBytes(&obs.credit_missed);
+        if (credit > claims.charged_bytes - claims.mapped_bytes)
+          return ticket.Refuse(Reason::kClaims, "credit_over_charge");
+        claims.mapped_bytes += credit;
+      }
+      obs.credit = claims.mapped_bytes;
+    }
+    const auto state = live.Totals();
+    // Cover the pool sample too. Equal charges do not rule out mapping churn.
+    if (claims.cap_bytes && live.ChargedBytes() != claims.charged_bytes) {
+      obs.pooled = state.pooled_bytes / mem::kPageBytes;
+      obs.mapped = state.mapped_bytes / mem::kPageBytes;
+      return ticket.Refuse(Reason::kChargeChanged, "charge_changed");
+    }
     static_assert(mem::kPageBytes == mem::GufoKv8Window::page);
     return ticket.Try(copying_bytes, bytes, *copy_limit,
                       resources->committed_backing_bytes(),
                       resources->surrendered_backing_bytes(), active,
                       state.pooled_bytes / mem::kPageBytes,
-                      state.mapped_bytes / mem::kPageBytes);
+                      state.mapped_bytes / mem::kPageBytes, claims);
   }
   // A host-pressure episode was logged; cleared when the shortfall ends.
   bool host_pressure_reported{};  // Packed: sizeof(Impl) is charged.
@@ -2683,6 +2730,11 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       entry = nullptr;
       common = 0;
     }
+    // Allocate before consuming the pin or marking the slot busy: the
+    // lease rollback handler starts only after this locked section.
+    std::shared_ptr<const void> cold_branch;
+    if (!live)
+      cold_branch = std::make_shared<const std::uint8_t>(0);
     if (pin && pin->active) {
       impl_->entries.at(pin->slot)->reserved = false;
       pin->Disarm();
@@ -2692,7 +2744,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     entry->used = ++impl_->clock;
     entry->adapted = adapted;
     if (!live) {
-      entry->branch = std::make_shared<const std::uint8_t>(0);
+      entry->branch = std::move(cold_branch);
       entry->durable.reset();
     }
     if (entry->live) {
@@ -3656,10 +3708,36 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
   // `requested` is what `site` asked for: the payload for RAM, the metadata
   // or staged bytes for the disk-only path.
   const auto refused = [&](const char* reason, const char* site,
-                           std::size_t requested) {
+                           std::size_t requested,
+                           const mem::CopyTicket::Observation* obs = nullptr) {
     ++::gufo::trio::metrics.capture_refused;
     // A failed log line must not replace the refusal.
     try {
+      std::string fields;
+      if (obs) {
+        fields = " detail=";
+        fields += obs->detail;
+        fields += " purpose=";
+        fields += request.generated_frontier ? "generated"
+                : request.purpose == SnapshotPurpose::kHistory ? "history"
+                : request.purpose == SnapshotPurpose::kBranchPoint ? "branch"
+                : request.purpose == SnapshotPurpose::kRetry ? "retry" : "continuation";
+        if (obs->credit_missed) fields += " credit_missed=1";
+        const auto add = [&](const char* key, const auto& value) {
+          if (value) fields += std::string(" ticket_") + key + "=" + std::to_string(*value);
+        };
+        add("fixed_backing", obs->fixed);
+        add("active", obs->active);
+        add("cap_bytes", obs->cap);
+        add("charged_bytes", obs->charged);
+        add("credit_bytes", obs->credit);
+        add("pooled_pages", obs->pooled);
+        add("mapped_pages", obs->mapped);
+        add("committed_bytes", obs->committed);
+        add("surrendered_bytes", obs->surrendered);
+        add("room_bytes", obs->room);
+        add("pending_bytes", obs->pending);
+      }
       Logger::Info(
           "cache",
           std::string(
@@ -3671,7 +3749,7 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
               " requested_bytes=" + std::to_string(requested) +
               " ledger_ram_bytes=" +
               std::to_string(cache.ledger.Snapshot().ram_bytes) +
-              BackingFields(*cache.resources));
+              BackingFields(*cache.resources) + fields);
     } catch (...) {
     }
     return CaptureRefused(reason, site);
@@ -3692,10 +3770,25 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
   if (!cache.TryCopy(ticket, bytes)) {
     // Settle refunds pending bytes. Do not invalidate the slot or attempt
     // eviction: Commit still records live even without a RAM checkpoint.
-    ++::gufo::trio::metrics.ticket_refused;
-    (void)refused("copy_ticket", "ram", bytes);
+    using Reason = mem::CopyTicket::Reason;
+    auto& counters = ::gufo::trio::metrics;
+    ++counters.ticket_refused;
+    switch (ticket.observed.reason) {
+      case Reason::kNone:  // Defensive fallback for an unclassified refusal.
+      case Reason::kInvalid: ++counters.ticket_refused_invalid; break;
+      case Reason::kCacheBusy: ++counters.ticket_refused_cache_busy; break;
+      case Reason::kChargeChanged: ++counters.ticket_refused_charge_changed; break;
+      case Reason::kGeometry: ++counters.ticket_refused_geometry; break;
+      case Reason::kClaims: ++counters.ticket_refused_claims; break;
+      case Reason::kPool: ++counters.ticket_refused_pool; break;
+      case Reason::kLegacyPool: ++counters.ticket_refused_legacy_pool; break;
+      case Reason::kLegacyCap: ++counters.ticket_refused_legacy_cap; break;
+      case Reason::kRoom: ++counters.ticket_refused_room; break;
+    }
+    (void)refused("copy_ticket", "ram", bytes, &ticket.observed);
     return {};
   }
+  if (ticket.Debited()) ++::gufo::trio::metrics.ticket_granted;
   const auto retain = request.Retain(request.capture_tokens, bytes);
   if (!cache.ram_enabled || bytes > cache.budget) {
     const auto reason = cache.ram_enabled ? "over_budget" : "ram_off";
@@ -3888,7 +3981,10 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
       ++::gufo::trio::metrics.headroom_refused;
       // Do not bypass the foreground reserve through optional disk staging.
       // The live frontier remains usable until its eventual reassignment.
-      Logger::Info("cache", "event=frontier_capture_refused reason=headroom");
+      try {
+        Logger::Info("cache", "event=frontier_capture_refused reason=headroom");
+      } catch (...) {
+      }
       return {};
     } catch (const cache::ResourceExhausted&) {
       if (!reclaim()) {
@@ -4048,8 +4144,7 @@ std::size_t ComponentTextCache::Lease::Commit(
       if (auto frontier = Capture())
         (void)PublishSnapshot(live, std::move(frontier), false);
     } catch (const std::exception& error) {
-      Logger::Info("cache",
-                   "event=frontier_capture_refused " + FrontierRefusal(error));
+      LogFrontierRefusal(error);
     }
   }
   auto positions =
@@ -4136,6 +4231,8 @@ std::size_t ComponentTextCache::Lease::Commit(
                        stable = impl_->stable, cached = impl_->cached,
                        source = impl_->source, persist = impl_->persist,
                        live = entry->live_tokens] {
+            // Release admission only after all task leases have settled.
+            FrontierBarrier completion{cache, entry, true};
             try {
               auto slot = entry->slot->Acquire(location);
               std::unique_ptr<Impl> request;
@@ -4164,14 +4261,8 @@ std::size_t ComponentTextCache::Lease::Commit(
               }
               task.impl_->slot.Commit();
             } catch (const std::exception& error) {
-              Logger::Info("cache", "event=frontier_capture_refused " +
-                                        FrontierRefusal(error));
+              LogFrontierRefusal(error);
             }
-            {
-              const std::lock_guard lock(cache->mutex);
-              entry->frontier_active = false;
-            }
-            cache->frontier_ready.notify_all();
           });
       barrier.armed = false;
     } catch (...) {
