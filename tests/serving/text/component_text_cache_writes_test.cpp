@@ -2053,6 +2053,16 @@ TEST_CASE("SharedStateReserveCreditsContinuedFrontier") {
     std::vector<TextRunnerToken> turn2 = turn1;
     for (int i = 0; i < 1500; ++i)
       turn2.push_back(10000 + i);
+    // A competing promise leaves only one page for the two-page delta.
+    // Failed admission must unwind the provisional pin without evicting.
+    {
+      mem::StateReservation competitor(2 * kPage);
+      assert(competitor.ok());
+      auto failed = cache.ReserveState(7 * kPage, turn2, nullptr);
+      assert(!failed);
+      assert(ledger.ChargeableBytes() == kPage);
+      assert(cache.ReclaimableStateBytes() == 5 * kPage);
+    }
     // 7 pages needed total, with 5 already on the frontier, reserves 2 pages.
     {
       auto cancelled_claim = cache.ReserveState(7 * kPage, turn2, nullptr);
@@ -2064,6 +2074,11 @@ TEST_CASE("SharedStateReserveCreditsContinuedFrontier") {
       std::vector<TextRunnerToken> cold(4000, 99);
       assert(cache.ReclaimableStateBytes() == 0);
       assert(!cache.ReclaimState(4 * kPage, cold, nullptr));
+      auto cancelled = cache.Acquire(
+          turn2, [] { return true; }, {}, true, 0, true, false, 7000,
+          &cancelled_claim->reservation, {}, 0, &cancelled_claim->pinned_slot);
+      assert(!cancelled && cancelled_claim->pinned_slot);
+      assert(cache.ReclaimableStateBytes() == 0);
       // Dropping the ticket (as on pre-Acquire cancellation) unpins the slot
       // and returns the incremental 2 pages.
     }
@@ -2076,19 +2091,32 @@ TEST_CASE("SharedStateReserveCreditsContinuedFrontier") {
     // A concurrent short cold acquire while turn2's ticket is pinned takes the
     // second slot instead of stealing slot 0.
     {
-      std::vector<TextRunnerToken> short_cold{777, 778};
+      std::vector<TextRunnerToken> short_cold(1000, 777);
       auto side_claim = cache.ReserveState(kPage, short_cold, nullptr);
       assert(side_claim && !side_claim->pinned_slot);
       auto side_lease = cache.Acquire(
           short_cold, {}, {}, true, 0, true, false, short_cold.size(),
           &side_claim->reservation, {}, 0, &side_claim->pinned_slot);
       assert(side_lease && side_lease->cached_tokens() == 0);
+      auto& side = dynamic_cast<State&>(side_lease->state());
+      runner->adapter->Append(side.slot, short_cold, short_cold);
+      const bool side_mapped = side.account->OnMap(kPage);
+      assert(side_mapped);
       (void)side_lease->Commit(short_cold, {}, short_cold);
     }
+    // Only the side frontier can pay for a cold admission.
+    assert(ledger.ChargeableBytes() == 0);
+    assert(cache.ReclaimableStateBytes() == kPage);
+    std::vector<TextRunnerToken> cold(1000, 999);
+    const bool reclaimed = cache.ReclaimState(kPage, cold, nullptr);
+    assert(reclaimed && ledger.ChargeableBytes() == kPage);
+    assert(cache.ReclaimableStateBytes() == 0);
+    auto old_pin = claim2->pinned_slot;
     auto lease2 =
         cache.Acquire(turn2, {}, {}, true, 0, true, false, 7000,
                       &claim2->reservation, {}, 0, &claim2->pinned_slot);
     assert(lease2 && lease2->cached_tokens() == turn1.size());
+    assert(!claim2->pinned_slot);
     auto& state2 = dynamic_cast<State&>(lease2->state());
     assert(state2.account->charged_bytes() == 7 * kPage);
     const std::span<const TextRunnerToken> tail(turn2.data() + turn1.size(),
@@ -2098,6 +2126,19 @@ TEST_CASE("SharedStateReserveCreditsContinuedFrontier") {
     (void)lease2->Commit(turn2, {}, turn2);
     lease2.reset();
 
+    // A delayed last reference to the consumed pin must not clear a new one.
+    {
+      auto next = turn2;
+      next.push_back(30000);
+      auto renewed = cache.ReserveState(7 * kPage, next, nullptr);
+      assert(renewed && renewed->pinned_slot);
+      assert(renewed->reservation.bytes() == 0);
+      old_pin.reset();
+      assert(cache.ReclaimableStateBytes() == 0);
+      const bool stolen = cache.ReclaimState(2 * kPage, cold, nullptr);
+      assert(!stolen);
+    }
+    assert(cache.ReclaimableStateBytes() == 7 * kPage);
     // With reuse=false on the same prefix, ReserveState does not protect the
     // unused frontier and reclaims it so the 7-page uncached request fits.
     auto uncached_claim =

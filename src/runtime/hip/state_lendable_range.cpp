@@ -1,3 +1,4 @@
+#include "src/runtime/hip/live_page_cap.hpp"
 #include "src/runtime/hip/state_lendable_range.hpp"
 
 #include <hip/hip_runtime.h>
@@ -175,7 +176,7 @@ public:
       const auto handle = handles_[p];
       pool_->ClearHome(handle);
       index_.erase(handle);
-      (void)hipMemRelease(handle);
+      (void)state_page_cap.Destroy([&] { return hipMemRelease(handle) == hipSuccess; });
       (void)hipGetLastError();
       handles_[p] = {};
       state_[p] = State::kAbsent;

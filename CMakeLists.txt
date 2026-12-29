@@ -404,6 +404,22 @@ if (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
   endif()
 endif()
 
+# Experimental state pool: one physical handle limit across all targets.
+set(GUFO_STATE_PAGE_CAP "" CACHE STRING "Maximum charged 2 MiB state pages (0 denies all)")
+if(NOT "${GUFO_STATE_PAGE_CAP}" MATCHES "^(0|[1-9][0-9]*)$" OR
+   GUFO_STATE_PAGE_CAP GREATER 8796093022207)
+  message(FATAL_ERROR "Set -DGUFO_STATE_PAGE_CAP=<decimal pages, 0..8796093022207>")
+endif()
+foreach(lang CXX HIP)
+  foreach(suffix "" _DEBUG _RELEASE _RELWITHDEBINFO _MINSIZEREL)
+    if("${CMAKE_${lang}_FLAGS${suffix}}" MATCHES "GUFO_STATE_PAGE_CAP")
+      message(FATAL_ERROR "Set GUFO_STATE_PAGE_CAP only via the CMake cache, not ${lang} flags")
+    endif()
+  endforeach()
+endforeach()
+add_compile_definitions("$<$<COMPILE_LANGUAGE:CXX,HIP>:GUFO_STATE_PAGE_CAP=${GUFO_STATE_PAGE_CAP}>")
+message(STATUS "gufo: GUFO_STATE_PAGE_CAP=${GUFO_STATE_PAGE_CAP} (2 MiB pages)")
+
 add_subdirectory(src/runtime/cache)
 add_subdirectory(src/runtime/sched)
 add_subdirectory(src/runtime/mem)

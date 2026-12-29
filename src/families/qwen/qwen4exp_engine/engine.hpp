@@ -182,6 +182,9 @@ public:
   /// as Q8_0 (see `ExpandedQ8_0Tensors`). The official MTP sidecar ships its
   /// inject as Q8_0, so the draft block is not counted.
   [[nodiscard]] std::size_t ExpandedQ8_0Tensors() const noexcept;
+  [[nodiscard]] std::uint32_t MaxBatchWidth() const noexcept {
+    return DecodeSessionLimit(traits().geometry(), HasDflash2());
+  }
   [[nodiscard]] std::uint32_t DecodeConcurrency() const noexcept {
     return options_.decode_concurrency;
   }
@@ -481,7 +484,12 @@ public:
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept;
 
   /// Compatibility version; bump on payload or inference arithmetic changes.
+#if defined(GUFO_QWEN4_KV8)
+  // "KV8", revision 1. Also partitions disk and live adapter identities.
+  static constexpr std::uint32_t kSnapshotPayloadVersion = 0x4b563801U;
+#else
   static constexpr std::uint32_t kSnapshotPayloadVersion = 21;
+#endif
   /// Bytes a snapshot of the current context occupies.
   [[nodiscard]] std::uint64_t SnapshotBytes() const;
   [[nodiscard]] std::uint64_t PrefillCheckpointBytes(

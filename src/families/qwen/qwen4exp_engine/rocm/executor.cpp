@@ -1,6 +1,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/kv8_layout.hpp"
 #include "src/platform/os/module.hpp"
 #include "src/runtime/hip/arch.hpp"
 
@@ -641,6 +642,20 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     AssignError(error_msg, "executor needs an operator table");
     return nullptr;
   }
+#if defined(GUFO_QWEN4_KV8)
+  // Snapshots describe trunk and draft with a single logical KV width.
+  const auto& trunk = model.trunk_heads();
+  const auto& draft = model.draft_heads();
+  if (trunk.attn_dim % 32 || draft.attn_dim % 32 ||
+      trunk.AttentionKvDim() != draft.AttentionKvDim()) {
+    AssignError(error_msg, "KV8 requires aligned heads and equal KV widths");
+    return nullptr;
+  }
+  if (model.config().rope_scaling.Enabled()) {
+    AssignError(error_msg, "KV8 does not support YaRN key re-rotation");
+    return nullptr;
+  }
+#endif
   if (model.tp_world_size() > 1 &&
       (!options.all_reduce || !options.start_reduce || !options.finish_reduce ||
        !options.reduce_status)) {
@@ -824,9 +839,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->hc_fused_state_ = Alloc<std::uint8_t>(
       a, e->options_.ops->hc_mix_q8_fused_state_bytes(), error_msg);
   e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg);
-  // One per request of a decode batch (GatedDeltaNetBatch, up to eight).
+  // One independent counter block per active GDN request.
   e->gdn_batch_fused_state_ =
-      Alloc<std::uint8_t>(a, 8 * GdnFusedStateBytes(), error_msg);
+      Alloc<std::uint8_t>(a, kDecodeSessions * GdnFusedStateBytes(), error_msg);
   e->router_fused_state_ =
       Alloc<std::uint8_t>(a, RouterFusedStateBytes(), error_msg);
   e->router_batch_state_ =
@@ -965,7 +980,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
   if (model.has_mtp() || e->dflash2()) {
-    s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
+    // Proposal reduction partials and packed verification winners reuse it.
+    s.mtp_argmax = Alloc<ArgmaxCandidate>(
+        a, std::max(kArgmaxParts, kDecodeBatchRows), error_msg);
     s.draft_head_ids = Alloc<std::int32_t>(a, kDraftHeadRows, error_msg);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
@@ -1511,7 +1528,7 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   s->control_ = state.data<Session::Control>(layout.control);
   if (layout.lora_scratch)
     s->lora_scratch_ = {state.data<float>(*layout.lora_scratch),
-                        hip::kLoraScratchFloats};
+                        kPackedLoraFloats};
   if (layout.mtp) {
     const auto& ids = *layout.mtp;
     s->mtp_.target_hidden = state.data<float>(layout.mtp_target_hidden);
@@ -1994,7 +2011,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const MixerHeads& heads = model_->trunk_heads();
   SessionStateLayout layout(kKvTileRows);
   auto& state = layout.state;
-  const std::size_t kv_row = heads.AttentionKvDim() * sizeof(__half);
+  const std::size_t kv_row = KvCacheRowBytes(heads.AttentionKvDim());
   const std::size_t index_bytes =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
       c.indexer_head_dim * sizeof(float);
@@ -2030,7 +2047,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
                                      c.HcDim() * sizeof(float));
   layout.control = state.Fixed(sizeof(Session::Control));
   if (options_.text_lora)
-    layout.lora_scratch = state.Fixed(hip::kLoraScratchBytes);
+    layout.lora_scratch = state.Fixed(kPackedLoraFloats * sizeof(float));
   if (mode == core::SessionMode::kSpeculative) {
     if (halo_mtp_ && default_stages_ && has_mtp() &&
         model_->tp_world_size() == 1 && c.vocab_size == 248320) {
@@ -2050,7 +2067,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
         std::size_t{std::max(options_.max_speculative, max_copy_rows())} *
         c.HcDim() * sizeof(float));
     layout.mtp =
-        attention(model_->draft_heads().AttentionKvDim() * sizeof(__half));
+        attention(KvCacheRowBytes(model_->draft_heads().AttentionKvDim()));
     layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
     if (!model_->draft_output().empty()) {
       layout.mtp_draft_rows = state.Fixed(
@@ -2105,10 +2122,21 @@ std::size_t Executor::DeferredScratchBytes() const {
   const auto& c = config();
   const auto& heads = model_->trunk_heads();
   std::size_t bytes = batch_logits_ == nullptr
-                          ? std::size_t{8} *
-                                std::min(8U, options_.max_speculative) *
-                                c.vocab_size * sizeof(float)
+                          ? BatchLogitRows() * c.vocab_size * sizeof(float)
                           : 0;
+  // These lazy batch allocations share the admission budget on the APU.
+  if (!hook_park_)
+    bytes += HookParkBytes();
+  if (!batch_controls_)
+    bytes += kDecodeSessions * sizeof(Session::Control);
+  if (has_mtp() && !batch_candidates_host_)
+    bytes += kDecodeSessions * sizeof(MtpCandidateLogits);
+  if (!batch_gdn_host_ && c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4)
+    bytes += std::size_t{c.num_layers} * kDecodeSessions * sizeof(GdnBatchItem);
+  if (!attn_batch_table_ && default_stages_ && c.compress_ratio != 0) {
+    const auto size = BatchAttentionSize();
+    bytes += 2 * size.table + size.partials + size.lists + size.counts;
+  }
   const auto linear = c.num_layers - c.num_layers / c.full_attention_interval;
   const auto conv =
       std::size_t{c.ssm_conv_kernel - 1} * heads.SsmConvChannels();

@@ -1,5 +1,7 @@
 #include "src/serving/api/api_routes.hpp"
 
+#include "src/runtime/trio_metrics.hpp"
+#include "src/runtime/hip/live_page_cap.hpp"
 #include <gufo/http.h>
 #include <gufo/http_server.h>
 
@@ -1362,7 +1364,10 @@ HttpResponse LlamaMetrics(TextGenerationBackend& b) {
     metrics.prompt_state.reserved_bytes.Set(budget->used_bytes);
     metrics.prompt_state.available_bytes.Set(budget->available_bytes);
   }
-  return PrometheusText(metrics.registry.Render());
+  auto body = metrics.registry.Render();
+  if (!body.empty() && body.back() != '\n') body += '\n';
+  body += ::gufo::trio::metrics.Render(::gufo::mem::state_page_cap);
+  return PrometheusText(std::move(body));
 }
 
 std::function<HttpResponse()> MetricsEndpoint(

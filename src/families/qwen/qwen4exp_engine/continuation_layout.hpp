@@ -71,9 +71,8 @@ public:
       std::uint32_t target, std::uint32_t draft, std::uint32_t blocks,
       std::uint32_t draft_blocks) const;
   [[nodiscard]] std::size_t PrivateBytes() const noexcept;
-  // Precommitted classes include allocator headroom. Preserve row capacity
-  // for independent execution slots and budget checkpoint tails explicitly;
-  // remaining capacity extends private-state retention.
+  // Precommitted classes include allocator headroom. The long KV8 trial
+  // budgets independent short prefixes and tails, not live session rows.
   [[nodiscard]] std::vector<ContinuationBackingClass> BackingPlan(
       std::size_t ram_bytes, std::uint32_t concurrency) const;
   // Completed pools contribute indexer_head_dim * sizeof(f16) per block,
@@ -88,6 +87,7 @@ public:
 private:
   std::uint32_t context_, ratio_, raw_capacity_;
   bool mtp_;
+  bool c16_eligible_;
   std::vector<ContinuationComponent> components_;
 };
 

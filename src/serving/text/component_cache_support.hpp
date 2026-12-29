@@ -1,6 +1,7 @@
 #ifndef GUFO_SERVING_TEXT_COMPONENT_CACHE_SUPPORT_HPP_
 #define GUFO_SERVING_TEXT_COMPONENT_CACHE_SUPPORT_HPP_
 
+#include "src/runtime/trio_metrics.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -484,6 +485,10 @@ public:
     }
   }
   void Emit(const cache::RetentionEvent& e) noexcept override {
+    auto& counters = ::gufo::trio::metrics;
+    if (e.action == cache::RetentionAction::kRemoved) ++counters.ram_removed;
+    if (e.action == cache::RetentionAction::kRefused) ++counters.ram_admission_refused;
+    if (e.action == cache::RetentionAction::kAdmitted) ++counters.ram_admitted;
     try {
       Logger::Info(
           "cache",

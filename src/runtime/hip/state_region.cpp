@@ -127,6 +127,11 @@ std::shared_ptr<Region> Region::Create(
       return region;
     }
   }
+#ifdef GUFO_STATE_PAGE_CAP
+  // A full hipMalloc here would bypass the physical page limit.
+  SetError(error, "capped state requires a VMM pool and a reserved address range");
+  return nullptr;
+#else
   // No virtual memory management, or no address range: the whole buffer,
   // zeroed like the demand-mapped pages and the buffers regions replace.
   void* data = nullptr;
@@ -148,6 +153,7 @@ std::shared_ptr<Region> Region::Create(
   region->backed_rows_.store(shape.rows, std::memory_order_release);
   region->mapped_bytes_.store(region->bytes_, std::memory_order_relaxed);
   return region;
+#endif
 }
 
 Region::~Region() {

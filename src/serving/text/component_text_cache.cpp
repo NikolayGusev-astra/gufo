@@ -1,3 +1,6 @@
+#include "src/runtime/hip/live_page_cap.hpp"
+#include "src/runtime/trio_metrics.hpp"
+#include "src/runtime/c16_trial.hpp"
 #include "src/serving/text/component_text_cache.hpp"
 
 #include <algorithm>
@@ -658,8 +661,10 @@ struct ComponentTextCache::Impl {
   };
   std::shared_ptr<LiveSelf> live_self{std::make_shared<LiveSelf>(this)};
   std::shared_ptr<SlotPin> PinSlotLocked(std::size_t slot) {
-    entries.at(slot)->reserved = true;
-    return std::make_shared<SlotPin>(live_self, slot);
+    auto& entry = entries.at(slot);
+    auto pin = std::make_shared<SlotPin>(live_self, slot);
+    entry->reserved = true;
+    return pin;
   }
   // At most one pressure demotion may hold payload beyond logical removal.
   // A full queue or this occupied slot drops further victims: holding more
@@ -677,6 +682,27 @@ struct ComponentTextCache::Impl {
   // RAM backing committed only to copy captures on their way to disk.
   std::size_t disk_backing{};
   bool ram_enabled{true};
+  // Only for the explicit C16 RAM-only trial. This limits new copies, never
+  // the live slot, already shared chunks, or the size of the input.
+  std::optional<std::size_t> copy_limit;
+  bool CopyTooLarge(std::size_t bytes) const noexcept {
+    if (!copy_limit || bytes <= *copy_limit) return false;
+    ++::gufo::trio::metrics.copy_limit_refused;
+    return true;
+  }
+  // Optional work must not wait on admission. Count an idle frontier worker
+  // as active and never assume the next request can use an idle slot's KV.
+  bool TryCopy(::gufo::mem::CopyTicket& ticket, std::size_t bytes) const {
+    if (!copy_limit || !bytes)
+      return true;
+    const std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock)
+      return false;
+    const auto active = std::ranges::count_if(entries, [](const auto& e) {
+      return e->busy || e->reserved || e->frontier_active;
+    });
+    return ticket.Try(bytes, *copy_limit, active);
+  }
   // A host-pressure episode was logged; cleared when the shortfall ends.
   bool host_pressure_reported{};  // Packed: sizeof(Impl) is charged.
   std::atomic<std::uint32_t> dropped_demotions{};  // Never reached disk.
@@ -987,7 +1013,15 @@ struct ComponentTextCache::Impl {
       // backing reads it while committing.
       lender_grant = borrowable ? std::min(own_grant, ram) : ram;
       lender_guard.Add(lender_grant);
-      resources->commit_backing(ram);
+      {
+        gufo::c16::Scope trial(automatic_ram);
+        resources->commit_backing(ram);
+        if (gufo::c16::partial_copy && count == 16 && !options) {
+          copy_limit = ram;
+          if (resources->backing_capacity_bytes)
+            copy_limit = std::min(ram, resources->backing_capacity_bytes());
+        }
+      }
       LogDeferredBacking(*resources, ram, borrowable, usable);
       slot_pinned_bytes = pinned;
     } else {
@@ -997,6 +1031,7 @@ struct ComponentTextCache::Impl {
       ledger.ConstrainLimits({ram + staging, ram, staging, ram});
     }
     budget = ram_enabled ? ram : 0;
+    ::gufo::trio::metrics.ram_budget_bytes = budget;
     FitExpertCache(experts, ram);
     if (options) {
       const auto* testing = disk_metadata_testing;
@@ -2115,7 +2150,7 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
     // A longer checkpoint has its prompt's input, as here (capture_input).
     if (ancestor &&
         ancestor->Manifest().input !=
-            At(input, std::min(ancestor->TokenCount(), prompt.size())))
+            At(input, std::min<std::size_t>(ancestor->TokenCount(), prompt.size())))
       ancestor.reset();
     // A longer prefix whose write the queue has taken but not finished
     // lends its chunks too: this write then waits for that one, and fails
@@ -3130,6 +3165,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
               " restore_ms=" +
               std::to_string(1000 * estimate->RestoreSeconds(
                                         request.restored, request.disk_hit)));
+    ::gufo::trio::metrics.Lookup(bool(live), request.disk_hit, request.cached,
+                                  request.restored, request.remapped);
     return lease;
   } catch (...) {
     if (lease)
@@ -3528,7 +3565,7 @@ bool ComponentTextCache::Lease::HasSnapshotFor(
 bool ComponentTextCache::Lease::TryReserveSnapshot(
     std::size_t bytes, std::size_t boundary, bool preserve,
     SnapshotPurpose purpose, std::span<const ContinuationToken> tokens) {
-  if (!impl_->capture)
+  if (!impl_->capture || impl_->cache->CopyTooLarge(bytes))
     return false;
   // Grids stay in RAM, except the one this lease persists.
   const bool ram_only =
@@ -3568,8 +3605,13 @@ void ComponentTextCache::Lease::PreparePrefill(std::size_t tokens) {
   // Between this thread's launches: nothing of the model's is in flight.
   if (impl_->cache->resources->settle)
     impl_->cache->resources->settle();
-  if (impl_->cache->resources->prepare_prefill)
-    impl_->cache->resources->prepare_prefill(tokens);
+  if (impl_->cache->resources->prepare_prefill) {
+    // GrowAhead is asynchronous. Check the entire possible grant, not the
+    // prompt delta. This is a veto, not accounting for the worker lifetime.
+    ::gufo::mem::CopyTicket warm;
+    if (impl_->cache->TryCopy(warm, impl_->cache->copy_limit.value_or(0)))
+      impl_->cache->resources->prepare_prefill(tokens);
+  }
 }
 
 std::size_t ComponentTextCache::Lease::CaptureBytes() const {
@@ -3603,12 +3645,12 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
   auto positions =
       cache.resources->adapter->Positions(request.slot.Execution());
   const auto bytes = request.entry->history->NewPayloadBytes(positions);
-  const auto retain = request.Retain(request.capture_tokens, bytes);
   // Logs why the capture was refused and returns the exception to throw.
   // `requested` is what `site` asked for: the payload for RAM, the metadata
   // or staged bytes for the disk-only path.
   const auto refused = [&](const char* reason, const char* site,
                            std::size_t requested) {
+    ++::gufo::trio::metrics.capture_refused;
     // A failed log line must not replace the refusal.
     try {
       Logger::Info(
@@ -3633,6 +3675,21 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
         std::string("schema=component-cache-v1 event=capture_failed reason=") +
             error.what());
   };
+  // Generated frontiers bypass TryReserveSnapshot. Recheck the actual
+  // incremental bytes before eviction, allocation or any transfer.
+  if (cache.CopyTooLarge(bytes)) {
+    (void)refused("over_budget", "ram", bytes);
+    return {};
+  }
+  ::gufo::mem::CopyTicket ticket;
+  if (!cache.TryCopy(ticket, bytes)) {
+    // Settle refunds pending bytes. Do not invalidate the slot or attempt
+    // eviction: Commit still records live even without a RAM checkpoint.
+    ++::gufo::trio::metrics.ticket_refused;
+    (void)refused("copy_ticket", "ram", bytes);
+    return {};
+  }
+  const auto retain = request.Retain(request.capture_tokens, bytes);
   if (!cache.ram_enabled || bytes > cache.budget) {
     const auto reason = cache.ram_enabled ? "over_budget" : "ram_off";
     try {
@@ -3819,6 +3876,7 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
           });
       break;
     } catch (const FrontierHeadroomRefused&) {
+      ++::gufo::trio::metrics.headroom_refused;
       // Do not bypass the foreground reserve through optional disk staging.
       // The live frontier remains usable until its eventual reassignment.
       Logger::Info("cache", "event=frontier_capture_refused reason=headroom");
@@ -3848,6 +3906,12 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
             throw;
           }
         }
+        // Rounding, pins or a concurrent capture can exhaust a smaller
+        // request too. Only capacity refusal is an optional cache miss.
+        if (cache.copy_limit) {
+          (void)refused("byte_capacity", site, requested);
+          return {};
+        }
         throw refused("byte_capacity", site, requested);
       }
     } catch (const std::exception& error) {
@@ -3855,6 +3919,8 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
       throw;
     }
   }
+  ++::gufo::trio::metrics.ram_captures;
+  ::gufo::trio::metrics.ram_copied_bytes += copied_payload;
   ++request.metrics.captures;
   request.metrics.captured_checkpoint_ids.push_back(checkpoint->Id().value);
   request.metrics.captured_bytes += captured_capacity;

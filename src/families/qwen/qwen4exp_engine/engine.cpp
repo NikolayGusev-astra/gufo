@@ -1,9 +1,11 @@
 #include "src/families/qwen/qwen4exp_engine/engine.hpp"
 
+#include "src/runtime/trio_metrics.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <gufo/ext/experimental/device_lora.hpp>
 #include <gufo/ext/host.hpp>
@@ -115,9 +117,26 @@ std::shared_ptr<Model> Model::Load(
     AssignError(error_msg, "qwen4exp model traits and operators are required");
     return nullptr;
   }
+#if defined(GUFO_QWEN4_KV8)
+  if (options.traits->geometry() != kQwen4_35B_A3BGeometry || stages ||
+      weights || options.tp_communicator ||
+      !options.dflash_model_path.empty()) {
+    AssignError(error_msg,
+                "KV8 requires built-in single-device Qwen4-35B-A3B "
+                "GGUF with optional MTP, not DFlash2");
+    return nullptr;
+  }
+  if (options.rope_scaling && options.rope_scaling->Enabled()) {
+    AssignError(error_msg, "KV8 does not support YaRN");
+    return nullptr;
+  }
+#endif
   std::shared_ptr<Model> m(new Model(options));
-  if (options.decode_concurrency == 0 || options.decode_concurrency > 8) {
-    AssignError(error_msg, "decode concurrency must be between one and eight");
+  const auto limit = DecodeSessionLimit(options.traits->geometry(),
+                                        !options.dflash_model_path.empty());
+  if (options.decode_concurrency == 0 || options.decode_concurrency > limit) {
+    AssignError(error_msg,
+                "decode concurrency must be in 1.." + std::to_string(limit));
     return nullptr;
   }
   if (options.max_draft_tokens == 0) {
@@ -171,6 +190,12 @@ std::shared_ptr<Model> Model::Load(
       !options.traits->AcceptsWeights(*m->weights_, nullptr, error_msg)) {
     return nullptr;
   }
+#if defined(GUFO_QWEN4_KV8)
+  if (m->weights_->config.rope_scaling.Enabled()) {
+    AssignError(error_msg, "KV8 requires native RoPE weights");
+    return nullptr;
+  }
+#endif
   if (options.rope_scaling.has_value()) {
     if (!ValidateRopeScaling(*options.rope_scaling,
                              m->weights_->config.context_length, error_msg)) {
@@ -363,6 +388,12 @@ std::shared_ptr<Model> Model::Load(
   if (!m->executor_) {
     return nullptr;
   }
+#if defined(GUFO_QWEN4_KV8)
+  std::fprintf(stderr,
+               "[Qwen4] KV8 active: int8 + fp16 scale, 34 B/32, "
+               "544 B per K or V row, native RoPE, MTP=%s\n",
+               m->mtp_weights_ ? "on" : "off");
+#endif
   return m;
 }
 
@@ -2458,6 +2489,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
   const std::uint32_t mtp_drafts =
       k - 1 - pending.lookup - pending.grammar_draft;
   const std::uint32_t mtp_accepted = std::min(keep - 1, mtp_drafts);
+  if (MtpEnabled() && !pending.d2)
+    ::gufo::trio::metrics.Draft(mtp_drafts, mtp_accepted);
   stats_.lookup += pending.lookup;
   stats_.lookup_accepted += pending.lookup != 0 ? keep - 1 - mtp_accepted : 0;
   if (pending.lookup != 0) {
@@ -2775,7 +2808,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       any |= batch_greedy(pending[i], requests[i]);
     const bool screened =
         !items.empty() && exec.ScreenedPass(*items.front().session) != 0;
-    if (any && !screened && rows <= rocm::kArgmaxParts) {
+    if (any && !screened && rows <= rocm::kDecodeBatchRows) {
       predictions.resize(rows);
       if (!exec.BatchGreedyPredictions(predictions, error_msg))
         return false;

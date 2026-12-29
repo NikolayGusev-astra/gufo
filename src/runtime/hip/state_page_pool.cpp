@@ -1,3 +1,4 @@
+#include "src/runtime/hip/live_page_cap.hpp"
 #include "src/runtime/hip/state_page_pool.hpp"
 
 #include <algorithm>
@@ -61,7 +62,9 @@ bool SupportsExport(hipMemAllocationProp prop) {
     return false;
   prop.requestedHandleType = hipMemHandleTypePosixFileDescriptor;
   hipMemGenericAllocationHandle_t handle{};
-  if (hipMemCreate(&handle, kPageBytes, &prop, 0) != hipSuccess) {
+  if (!state_page_cap.TryCreate([&] {
+        return hipMemCreate(&handle, kPageBytes, &prop, 0) == hipSuccess;
+      })) {
     (void)hipGetLastError();
     return false;
   }
@@ -72,7 +75,7 @@ bool SupportsExport(hipMemAllocationProp prop) {
   (void)hipGetLastError();
   if (exported)
     platform::CloseDeviceFile(fd);
-  (void)hipMemRelease(handle);
+  (void)state_page_cap.Destroy([&] { return hipMemRelease(handle) == hipSuccess; });
   return exported;
 }
 
@@ -247,7 +250,7 @@ PagePool::~PagePool() {
   Stop();
   for (auto* list : {&free_, &recycled_})
     for (const auto handle : *list) {
-      (void)hipMemRelease(handle);
+      (void)state_page_cap.Destroy([&] { return hipMemRelease(handle) == hipSuccess; });
       StateLedger::Process().RemovePooled(kPageBytes);
     }
   if (zero_stream_)
@@ -255,7 +258,9 @@ PagePool::~PagePool() {
 }
 
 bool PagePool::CreatePage(hipMemGenericAllocationHandle_t* handle) {
-  if (hipMemCreate(handle, kPageBytes, &prop_, 0) == hipSuccess)
+  if (state_page_cap.TryCreate([&] {
+        return hipMemCreate(handle, kPageBytes, &prop_, 0) == hipSuccess;
+      }))
     return true;
   (void)hipGetLastError();
   return false;
@@ -538,9 +543,9 @@ std::size_t PagePool::ReleaseFree(std::size_t bytes) {
     // A page the cache lent goes back to it; the cache gives up its own.
     if (ReturnHome(handle))
       continue;
-    (void)hipMemRelease(handle);
+    if (state_page_cap.Destroy([&] { return hipMemRelease(handle) == hipSuccess; }))
+      released += kPageBytes;
     (void)hipGetLastError();
-    released += kPageBytes;
   }
   return released;
 }
@@ -1201,7 +1206,7 @@ void PagePool::Run() {
       lock.unlock();
       for (const auto handle : surplus)
         if (!ReturnHome(handle))
-          (void)hipMemRelease(handle);
+          (void)state_page_cap.Destroy([&] { return hipMemRelease(handle) == hipSuccess; });
       lock.lock();
       continue;
     }
@@ -1310,7 +1315,7 @@ void PagePool::Run() {
       // A page the cache lent goes back to it: the cache still maps it, so
       // releasing it to the driver would free nothing.
       if (!ReturnHome(handle))
-        (void)hipMemRelease(handle);
+        (void)state_page_cap.Destroy([&] { return hipMemRelease(handle) == hipSuccess; });
       lock.lock();
       continue;
     }

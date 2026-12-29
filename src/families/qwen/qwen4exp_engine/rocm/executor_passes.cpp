@@ -3,6 +3,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/kv8_layout.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -494,6 +495,17 @@ std::vector<std::uint32_t> Executor::LayerHookBoundaries(
   return after;
 }
 
+std::size_t Executor::HookParkBytes() const {
+  const auto& c = config();
+  constexpr std::size_t rows = kHookParkedRows;
+  const auto norm = std::max(
+      rows * c.HcDim() * sizeof(float),
+      rows * XnHalfStride() * sizeof(__half) + Q8TiledBytes(rows, c.HcDim()));
+  return norm + rows * sizeof(float) *
+                    (c.HcDim() + c.hc_count * HcInjectParts(c.hidden_size) +
+                     c.hidden_size + c.hc_count);
+}
+
 bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   // The host may read pinned buffers this pass still copies from (the PLE
   // rows), and `between` rewrites them: finish the queued layers first.
@@ -531,32 +543,32 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   // combine's norm in xn_half/xn_q8t (otherwise xn), and a deferred residual
   // update in block_out/hc_defer_w.
   const Config& c = config();
-  constexpr std::size_t kParked = kHookParkedRows;
+  const std::size_t parked_rows = std::min(kHookParkedRows, scratch_rows_);
   struct Parked {
     void* buffer;
     std::size_t bytes;
   };
   std::vector<Parked> parked{
-      {s_.res, kParked * c.HcDim() * sizeof(float)},
-      {s_.inject,
-       kParked * c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float)}};
+      {s_.res, parked_rows * c.HcDim() * sizeof(float)},
+      {s_.inject, parked_rows * c.hc_count * HcInjectParts(c.hidden_size) *
+                      sizeof(float)}};
   if (xn_half) {
-    parked.push_back({s_.xn_half, kParked * XnHalfStride() * sizeof(__half)});
-    parked.push_back({s_.xn_q8t, Q8TiledBytes(kParked, c.HcDim())});
+    parked.push_back(
+        {s_.xn_half, parked_rows * XnHalfStride() * sizeof(__half)});
+    parked.push_back({s_.xn_q8t, Q8TiledBytes(parked_rows, c.HcDim())});
   } else {
-    parked.push_back({s_.xn, kParked * c.HcDim() * sizeof(float)});
+    parked.push_back({s_.xn, parked_rows * c.HcDim() * sizeof(float)});
   }
   if (deferred) {
-    parked.push_back({s_.block_out, kParked * c.hidden_size * sizeof(float)});
-    parked.push_back({s_.hc_defer_w, kParked * c.hc_count * sizeof(float)});
+    parked.push_back(
+        {s_.block_out, parked_rows * c.hidden_size * sizeof(float)});
+    parked.push_back({s_.hc_defer_w, parked_rows * c.hc_count * sizeof(float)});
   }
   if (hook_park_ == nullptr) {
-    const std::size_t most =
-        kParked * (c.HcDim() * sizeof(float) + XnHalfStride() * sizeof(__half) +
-                   c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float) +
-                   c.hidden_size * sizeof(float) + c.hc_count * sizeof(float)) +
-        Q8TiledBytes(kParked, c.HcDim());
-    if (!Check(hipMalloc(&hook_park_, most), "layer hook park", error_msg))
+    // Later hooks can run on a larger scratch set. Allocate once for the
+    // maximum, but never copy past the current set's row capacity.
+    if (!Check(hipMalloc(&hook_park_, HookParkBytes()), "layer hook park",
+               error_msg))
       return false;
   }
   auto* at = static_cast<std::uint8_t*>(hook_park_);
@@ -1335,8 +1347,13 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   return true;
 }
 
+#if defined(GUFO_QWEN4_KV8)
+constexpr std::array<char, 8> kSnapshotMagic{'Q', 'F', 'N', 'S',
+                                             'N', 'A', 'P', '8'};
+#else
 constexpr std::array<char, 8> kSnapshotMagic{'Q', 'F', 'N', 'S',
                                              'N', 'A', 'P', '6'};
+#endif
 
 /// Fixed header ahead of the section bytes. It carries every geometry
 /// value the section sizes derive from, so a payload of another artifact
@@ -1460,8 +1477,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
               std::uint64_t{h.ple_elems} * sizeof(float), "PLE history")) {
     return 0;
   }
-  const std::uint64_t kv_bytes =
-      std::uint64_t{h.position} * h.kv_row * sizeof(__half);
+  const std::uint64_t kv_row_bytes = KvCacheRowBytes(h.kv_row);
+  const std::uint64_t kv_bytes = h.position * kv_row_bytes;
   const std::uint64_t index_row_bytes =
       std::uint64_t{h.indexer_head_dim} * sizeof(float);
   const std::uint32_t index_begin = h.blocks * h.compress_ratio;
@@ -1472,9 +1489,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
     if (((il + 1) % h.full_attention_interval) == 0) {
       const auto* at = attention(il);
       if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes, "K cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half)) ||
+                  kv_row_bytes) ||
           !region(at != nullptr ? at->v_cache : nullptr, kv_bytes, "V cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half))) {
+                  kv_row_bytes)) {
         return 0;
       }
       // Serialize only unpooled rows, in chronological order. The physical
@@ -1521,14 +1538,11 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
             "draft pooled keys",
             std::uint64_t{h.indexer_head_dim} * sizeof(__half), true, true))
       return 0;
-    const std::uint64_t mtp_kv_bytes =
-        std::uint64_t{h.mtp_position} * h.kv_row * sizeof(__half);
+    const std::uint64_t mtp_kv_bytes = h.mtp_position * kv_row_bytes;
     if (!region(mtp != nullptr ? mtp->k_cache : nullptr, mtp_kv_bytes,
-                "draft K cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
+                "draft K cache", kv_row_bytes, true) ||
         !region(mtp != nullptr ? mtp->v_cache : nullptr, mtp_kv_bytes,
-                "draft V cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
+                "draft V cache", kv_row_bytes, true) ||
         !region(
             mtp != nullptr ? mtp->h : nullptr,
             h.mtp_residual_valid ? std::uint64_t{h.hc_dim} * sizeof(float) : 0,
@@ -1763,6 +1777,8 @@ bool Executor::RestoreSnapshot(Session& session,
       h.mtp_position - h.mtp_blocks * h.compress_ratio >
           session.index_capacity_ ||
       h.hidden_rows > h.position || h.hidden_rows > options_.max_speculative ||
+      // hidden_rows was bounded above; the entire MTP lag must fit.
+      (h.has_mtp && h.position - h.mtp_position > h.hidden_rows) ||
       h.mtp_residual_valid > 1 ||
       (h.mtp_residual_valid != 0 && h.mtp_position == 0) ||
       (h.has_mtp == 0 && (h.mtp_position != 0 || h.hidden_rows != 0 ||
